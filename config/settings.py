@@ -2,11 +2,25 @@ import json
 import os
 from pathlib import Path
 
+import dj_database_url
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# روی Render متغیر RENDER=true به‌صورت خودکار تنظیم می‌شود.
+ON_RENDER = bool(os.environ.get("RENDER"))
+RENDER_HOST = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
+
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-insecure-change-me")
-DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
-ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",")
+# روی Render پیش‌فرض DEBUG خاموش است؛ روی سیستم خودتان پیش‌فرض روشن.
+DEBUG = os.environ.get("DJANGO_DEBUG", "0" if ON_RENDER else "1") == "1"
+
+if ON_RENDER and not DEBUG and SECRET_KEY == "dev-insecure-change-me":
+    raise RuntimeError("DJANGO_SECRET_KEY باید در Environment رندر تنظیم شود.")
+
+_hosts = os.environ.get("DJANGO_ALLOWED_HOSTS", "" if ON_RENDER else "*")
+ALLOWED_HOSTS = [h.strip() for h in _hosts.split(",") if h.strip()]
+if RENDER_HOST and RENDER_HOST not in ALLOWED_HOSTS and "*" not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(RENDER_HOST)
 
 INSTALLED_APPS = [
     "daphne",  # باید اولین مورد باشد تا runserver به‌صورت ASGI اجرا شود
@@ -22,6 +36,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",  # سرو فایل‌های static در پروداکشن
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -43,18 +58,32 @@ TEMPLATES = [{
 }]
 
 ASGI_APPLICATION = "config.asgi.application"
-DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+# اگر DATABASE_URL (مثلاً PostgreSQL رندر) تنظیم شده باشد از آن استفاده می‌شود، وگرنه SQLite محلی.
+DATABASES = {
+    "default": dj_database_url.config(
+        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+        conn_max_age=600,
+    )
+}
 
 LANGUAGE_CODE = "fa"
 TIME_ZONE = "Asia/Tehran"
 USE_I18N = True
 USE_TZ = True
-STATIC_URL = "static/"
-STATICFILES_DIRS = [BASE_DIR / "static"]
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STATICFILES_DIRS = [BASE_DIR / "static"] if (BASE_DIR / "static").is_dir() else []
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    # نسخه بدون manifest: آدرس‌های ثابت مثل /static/classroom/... در view ها بدون مشکل کار می‌کنند.
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+}
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # تنظیمات امنیتی تکمیلی؛ در حالت توسعه رفتار ساده حفظ می‌شود.
 CSRF_TRUSTED_ORIGINS = [x.strip() for x in os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "").split(",") if x.strip()]
+if RENDER_HOST and f"https://{RENDER_HOST}" not in CSRF_TRUSTED_ORIGINS:
+    CSRF_TRUSTED_ORIGINS.append(f"https://{RENDER_HOST}")
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SESSION_COOKIE_HTTPONLY = True
