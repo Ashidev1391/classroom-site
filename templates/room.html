@@ -231,8 +231,30 @@ function applyPerms(p) {
 function addTile(id, label, stream, muted, teacher) {
   const d = el('div', { className: 'tile' + (teacher ? ' teacher' : ''), id: 'tile-' + id });
   const v = el('video', { autoplay: true, playsInline: true, muted, srcObject: stream });
+  v.setAttribute('playsinline', ''); v.setAttribute('autoplay', '');
   d.append(v, el('span', { textContent: label })); $('#grid').append(d);
+  if (!muted) tryPlay(v);
 }
+/* مرورگرهای موبایل پخش خودکار صدا را تا قبل از یک لمس کاربر مسدود می‌کنند */
+let audioBlocked = false;
+function tryPlay(v) {
+  const r = v.play();
+  if (r && r.catch) r.catch(() => { audioBlocked = true; showSoundBtn(); });
+}
+function showSoundBtn() {
+  if ($('#soundBtn')) return;
+  const b = el('button', { id: 'soundBtn', className: 'btn', textContent: '🔊 برای شنیدن صدا اینجا را لمس کنید' });
+  b.style.cssText = 'position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:2000;padding:12px 20px;font-size:1em';
+  b.onclick = () => { enableSound(); };
+  document.body.append(b);
+}
+function enableSound() {
+  document.querySelectorAll('#grid video').forEach(v => { if (!v.muted || v.closest('#tile-me') == null) v.play().catch(() => {}); });
+  audioBlocked = false;
+  const b = $('#soundBtn'); if (b) b.remove();
+}
+document.addEventListener('click', () => { if (audioBlocked) enableSound(); }, true);
+document.addEventListener('touchend', () => { if (audioBlocked) enableSound(); }, true);
 function makePeer(id, info, initiator) {
   if (peers[id]) return peers[id];
   const pc = new RTCPeerConnection({ iceServers: cfg.ice });
@@ -241,8 +263,18 @@ function makePeer(id, info, initiator) {
   const jobs = [];
   ['audio', 'video'].forEach(k => { p.tr[k] = pc.addTransceiver(k, { direction: 'sendrecv' }); jobs.push(setSender(p, k)); });
   addTile(id, p.name + (p.teacher ? ' (استاد)' : p.guest ? ' (مهمان)' : ''), p.stream, false, p.teacher);
-  pc.ontrack = e => { p.stream.addTrack(e.track); applyPerms(p); };
+  p.initiator = initiator; p.queue = Promise.resolve(); p.pending = [];
+  pc.ontrack = e => {
+    if (!p.stream.getTracks().includes(e.track)) p.stream.addTrack(e.track);
+    applyPerms(p);
+    const v = document.querySelector('#tile-' + id + ' video'); if (v) tryPlay(v);
+  };
   pc.onicecandidate = e => e.candidate && send({ type: 'signal', to: id, data: { candidate: e.candidate } });
+  pc.oniceconnectionstatechange = () => {
+    const st = pc.iceConnectionState;
+    if (st === 'failed' && p.initiator) restartIce(id);
+    if (st === 'disconnected' && p.initiator) setTimeout(() => { if (peers[id] === p && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') restartIce(id); }, 4000);
+  };
   if (initiator) {
     Promise.all(jobs).then(() => pc.createOffer()).then(o => pc.setLocalDescription(o))
       .then(() => send({ type: 'signal', to: id, data: { sdp: pc.localDescription } }));
@@ -250,16 +282,35 @@ function makePeer(id, info, initiator) {
   renderPeople();
   return p;
 }
-async function onSignal(m) {
+function restartIce(id) {
+  const p = peers[id]; if (!p || !p.initiator) return;
+  p.queue = p.queue.then(async () => {
+    try {
+      const o = await p.pc.createOffer({ iceRestart: true });
+      await p.pc.setLocalDescription(o);
+      send({ type: 'signal', to: id, data: { sdp: p.pc.localDescription } });
+    } catch (e) {}
+  });
+}
+function onSignal(m) {
   const p = peers[m.sender] || makePeer(m.sender, m, false);
   const d = m.data || {};
-  if (d.sdp) {
-    await p.pc.setRemoteDescription(d.sdp);
-    if (d.sdp.type === 'offer') {
-      await p.pc.setLocalDescription(await p.pc.createAnswer());
-      send({ type: 'signal', to: m.sender, data: { sdp: p.pc.localDescription } });
-    }
-  } else if (d.candidate) { try { await p.pc.addIceCandidate(d.candidate); } catch (e) {} }
+  // پیام‌های سیگنال باید پشت‌سرهم پردازش شوند؛ وگرنه ICE candidate قبل از SDP می‌رسد و گم می‌شود
+  p.queue = p.queue.then(async () => {
+    try {
+      if (d.sdp) {
+        await p.pc.setRemoteDescription(d.sdp);
+        while (p.pending.length) { try { await p.pc.addIceCandidate(p.pending.shift()); } catch (e) {} }
+        if (d.sdp.type === 'offer') {
+          await p.pc.setLocalDescription(await p.pc.createAnswer());
+          send({ type: 'signal', to: m.sender, data: { sdp: p.pc.localDescription } });
+        }
+      } else if (d.candidate) {
+        if (p.pc.remoteDescription) { try { await p.pc.addIceCandidate(d.candidate); } catch (e) {} }
+        else p.pending.push(d.candidate);
+      }
+    } catch (e) { console.warn('signal error', e); }
+  });
 }
 function removePeer(id) {
   const p = peers[id]; if (!p) return;
@@ -575,9 +626,10 @@ function handle(m) {
   if (p && m.sender_perms) { p.perms = m.sender_perms; applyPerms(p); }
   switch (m.type) {
     case 'welcome':
+      retries = 0; $('#chat').textContent = '';
       myId = m.peer_id; myPerms = m.perms; m.history.forEach(addChat); privateMessages = m.private_history || []; privateStudents = m.active_students || []; renderPrivateThreads(); files = m.files || []; renderFiles(); poll = m.poll ? { ...m.poll, closed: false } : null; myVote = m.my_vote ?? null; renderPoll();
       setStatus('متصل'); applyMyPerms();
-      if (cfg.isTeacher) startMedia(['audio', 'video']);
+      if (cfg.isTeacher && !local.audio && !local.video) startMedia(['audio', 'video']);
       break;
     case 'join': makePeer(m.sender, m, true); if (cfg.isTeacher) send({ type: 'board_sync', to: m.sender, page:pageIndex, ops }); break;
     case 'signal': onSignal(m); break;
@@ -605,15 +657,30 @@ function handle(m) {
     case 'poll_ack': myVote = m.choice; renderPoll(); break;
     case 'poll_counts': if (poll && poll.id === m.id) { poll.counts = m.counts; renderPoll(); } break;
     case 'poll_closed': if (poll && poll.id === m.id) { poll.closed = true; poll.counts = m.counts; poll.correct = m.correct; renderPoll(); } break;
-    case 'kicked': alert('شما توسط استاد از کلاس خارج شدید.'); location.href = cfg.home; break;
-    case 'ended': alert('کلاس پایان یافت.'); location.href = cfg.home; break;
+    case 'kicked': noReconnect = true; alert('شما توسط استاد از کلاس خارج شدید.'); location.href = cfg.home; break;
+    case 'ended': noReconnect = true; alert('کلاس پایان یافت.'); location.href = cfg.home; break;
   }
 }
+let retries = 0, noReconnect = false, reconnectTimer = null;
 function connect() {
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + cfg.wsPath);
-  ws.onmessage = e => handle(JSON.parse(e.data));
-  ws.onclose = () => setStatus('اتصال قطع شد — صفحه را تازه کنید');
+  clearTimeout(reconnectTimer);
+  const sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + cfg.wsPath);
+  ws = sock;
+  sock.onmessage = e => handle(JSON.parse(e.data));
+  sock.onclose = () => {
+    if (sock !== ws) return;
+    Object.keys(peers).forEach(removePeer);   // peer_id جدید می‌گیریم؛ اتصال‌های قبلی بی‌اعتبارند
+    if (noReconnect) return setStatus('از کلاس خارج شدید');
+    if (retries >= 10) return setStatus('اتصال قطع شد — صفحه را تازه کنید');
+    const wait = Math.min(1000 * 2 ** retries, 15000); retries++;
+    setStatus('اتصال قطع شد — تلاش مجدد…');
+    reconnectTimer = setTimeout(connect, wait);
+  };
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !noReconnect && (!ws || ws.readyState > 1)) { retries = 0; connect(); }
+});
+window.addEventListener('online', () => { if (!noReconnect && (!ws || ws.readyState > 1)) { retries = 0; connect(); } });
 
 addTile('me', cfg.name + ' (شما)', new MediaStream(), true, cfg.isTeacher);
 drawBg(); updateButtons(); renderPeople(); updatePageLabel(); connect();
