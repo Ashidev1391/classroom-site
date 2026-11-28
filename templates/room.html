@@ -162,7 +162,7 @@ const setStatus = t => $('#status').textContent = t;
 
 /* ================= رسانه‌ی محلی ================= */
 const outTrack = k => k === 'video' ? (local.screen || local.video) : local.audio;
-function setSender(p, k) { const t = p.tr[k]; return t ? t.sender.replaceTrack(outTrack(k)).catch(() => {}) : Promise.resolve(); }
+function setSender(p, k) { const t = p.tr[k]; if (!t) return Promise.resolve(); return Promise.resolve().then(() => t.sender.replaceTrack(outTrack(k))).catch(err => { console.warn('replaceTrack failed', k, p.name, err); }); }
 function pushTrack(k) { Object.values(peers).forEach(p => setSender(p, k)); }
 function updateMe() {
   const v = document.querySelector('#tile-me video');
@@ -263,7 +263,7 @@ function makePeer(id, info, initiator) {
   const jobs = [];
   ['audio', 'video'].forEach(k => { p.tr[k] = pc.addTransceiver(k, { direction: 'sendrecv' }); jobs.push(setSender(p, k)); });
   addTile(id, p.name + (p.teacher ? ' (استاد)' : p.guest ? ' (مهمان)' : ''), p.stream, false, p.teacher);
-  p.initiator = initiator; p.queue = Promise.resolve(); p.pending = [];
+  p.initiator = initiator; p.queue = Promise.resolve(); p.pending = []; p.restartPending = false;
   pc.ontrack = e => {
     if (!p.stream.getTracks().includes(e.track)) p.stream.addTrack(e.track);
     applyPerms(p);
@@ -273,23 +273,34 @@ function makePeer(id, info, initiator) {
   pc.oniceconnectionstatechange = () => {
     const st = pc.iceConnectionState;
     if (st === 'failed' && p.initiator) restartIce(id);
-    if (st === 'disconnected' && p.initiator) setTimeout(() => { if (peers[id] === p && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') restartIce(id); }, 4000);
+    if (st === 'disconnected' && p.initiator) setTimeout(() => { if (peers[id] === p && pc.iceConnectionState === 'disconnected') restartIce(id); }, 5000);
   };
   if (initiator) {
-    Promise.all(jobs).then(() => pc.createOffer()).then(o => pc.setLocalDescription(o))
-      .then(() => send({ type: 'signal', to: id, data: { sdp: pc.localDescription } }));
+    // ابتدا Trackها را Senderها قرار می‌دهیم و سپس Offer می‌سازیم؛ این ترتیب
+    // جلوی Offer بدون رسانه/با رسانه ناقص در ورود هم‌زمان کاربران را می‌گیرد.
+    p.queue = p.queue.then(async () => {
+      try {
+        await Promise.all(jobs);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        send({ type: 'signal', to: id, data: { sdp: pc.localDescription } });
+      } catch (err) { console.warn('initial offer failed', id, err); }
+    });
   }
   renderPeople();
   return p;
 }
 function restartIce(id) {
-  const p = peers[id]; if (!p || !p.initiator) return;
+  const p = peers[id]; if (!p || !p.initiator || p.restartPending) return;
+  p.restartPending = true;
   p.queue = p.queue.then(async () => {
     try {
+      if (!peers[id] || peers[id] !== p) return;
       const o = await p.pc.createOffer({ iceRestart: true });
       await p.pc.setLocalDescription(o);
       send({ type: 'signal', to: id, data: { sdp: p.pc.localDescription } });
-    } catch (e) {}
+    } catch (e) { console.warn('ICE restart failed', id, e); }
+    finally { p.restartPending = false; }
   });
 }
 function onSignal(m) {
